@@ -3,6 +3,7 @@ import { prisma } from '../lib/prisma.js';
 import { authenticate, authorize } from '../middleware/auth.js';
 import { UserRole } from '@afyaToken/types';
 import { logger } from '../lib/logger.js';
+import { checkShaEligibility, resolveIdentifier } from '../lib/shaEligibility.js';
 import crypto from 'crypto';
 
 export const coverageRouter = Router();
@@ -11,35 +12,58 @@ coverageRouter.use(authenticate);
 
 // ── QR CODE PAYLOAD STRUCTURE ────────────────────────────────────────────────
 // The QR code contains a signed, time-limited coverage proof.
-// Facility scans this → calls /verify to confirm on backend.
-// Privacy: QR contains ONLY coverage status, tier, and verification token.
-//          It does NOT contain: contribution history, balance, financial data.
+// Facility scans this → calls /verify → backend does a LIVE lookup
+// (local DB + SHA registry) using identifiers from the DB, not QR claims.
+// Privacy: QR contains ONLY identifiers, coverage status, tier and a signature.
+//          It does NOT contain: registry details, contribution history, balance.
 interface CoverageQRPayload {
-    patientShaId: string;        // SHA member ID (e.g., SHA-KE-2024-8821)
+    patientShaId: string;            // SHA member ID (e.g., SHA-KE-2024-8821)
+    patientCrNumber: string | null;  // Client Registry ID, if known
     coverageActive: boolean;
     tier: string;
-    issuedAt: number;            // Unix timestamp
-    expiresAt: number;           // Valid for 5 minutes
-    verificationToken: string;   // HMAC signature for tamper detection
+    issuedAt: number;                // Unix timestamp
+    expiresAt: number;               // Valid for 5 minutes
+    verificationToken: string;       // HMAC signature over ALL fields above
 }
 
-// Prisma payload types matching the `include`/`select` shapes used below,
-// so the .map() callbacks don't fall back to implicit `any`.
+// ── SIGNING ──────────────────────────────────────────────────────────────────
+function getHmacSecret(): string {
+    const secret = process.env.COVERAGE_HMAC_SECRET;
+    if (secret) return secret;
+    if (process.env.NODE_ENV === 'production') {
+        throw new Error('COVERAGE_HMAC_SECRET must be set in production');
+    }
+    return process.env.JWT_SECRET || 'afya-coverage-dev-secret'; // dev only
+}
 
-function generateVerificationToken(data: string): string {
-    const secret = process.env.COVERAGE_HMAC_SECRET || process.env.JWT_SECRET || 'afya-coverage-secret';
-    return crypto.createHmac('sha256', secret).update(data).digest('hex').substring(0, 16);
+// Signs every field including expiresAt, so expiry cannot be tampered with.
+function signPayload(p: Omit<CoverageQRPayload, 'verificationToken'>): string {
+    const data = [
+        p.patientShaId,
+        p.patientCrNumber ?? '',
+        p.coverageActive,
+        p.tier,
+        p.issuedAt,
+        p.expiresAt,
+    ].join('|');
+    return crypto.createHmac('sha256', getHmacSecret()).update(data).digest('hex');
+}
+
+function safeEqual(a: string, b: string): boolean {
+    const ba = Buffer.from(a);
+    const bb = Buffer.from(b);
+    return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
 }
 
 // ── GET /api/v1/coverage/qr ──────────────────────────────────────────────────
 // Generate a time-limited QR code payload for the patient to present at facility
-// Privacy: Only coverage status and tier are exposed — NO financial data
+// Privacy: Only identifiers, coverage status and tier are exposed — NO financial data
 coverageRouter.get('/qr', async (req, res, next) => {
     try {
         const userId = req.user!.userId;
 
         const [user, wallet, afyaScore] = await Promise.all([
-            prisma.user.findUnique({ where: { id: userId }, select: { shaId: true, fullName: true } }),
+            prisma.user.findUnique({ where: { id: userId }, select: { shaId: true, crNumber: true, fullName: true } }),
             prisma.wallet.findUnique({ where: { userId }, select: { balanceAfya: true, lockedAfya: true, coverageStatus: true } }),
             prisma.afyaScore.findUnique({ where: { userId }, select: { tier: true, streakDays: true, score: true } }),
         ]);
@@ -53,18 +77,20 @@ coverageRouter.get('/qr', async (req, res, next) => {
         const isActive = wallet.coverageStatus === 'ACTIVE' && totalCoverageTokens >= 10;
         const tier = afyaScore?.tier || 'BRONZE';
         const now = Math.floor(Date.now() / 1000);
-        const expiresAt = now + (5 * 60); // 5-minute validity
+        const expiresAt = now + 5 * 60; // 5-minute validity
 
-        const tokenData = `${user.shaId}:${isActive}:${tier}:${now}`;
-        const verificationToken = generateVerificationToken(tokenData);
-
-        const qrPayload: CoverageQRPayload = {
+        const unsigned = {
             patientShaId: user.shaId || 'PENDING',
+            patientCrNumber: user.crNumber ?? null,
             coverageActive: isActive,
             tier,
             issuedAt: now,
             expiresAt,
-            verificationToken,
+        };
+
+        const qrPayload: CoverageQRPayload = {
+            ...unsigned,
+            verificationToken: signPayload(unsigned),
         };
 
         res.json({
@@ -87,9 +113,10 @@ coverageRouter.get('/qr', async (req, res, next) => {
 });
 
 // ── POST /api/v1/coverage/verify ─────────────────────────────────────────────
-// Facility scans patient QR → calls this to verify coverage on backend
-// Privacy: Response contains ONLY coverage status and tier
-//          Does NOT contain: balance, contribution amounts, financial history
+// Facility scans patient QR → calls this to verify coverage on backend.
+// Runs: signature + expiry check → local live check → SHA registry eligibility.
+// Privacy: Response contains ONLY coverage status, tier, scheme names and
+//          consent flags. Does NOT contain: balance, contributions, financials.
 coverageRouter.post('/verify', authorize(UserRole.FACILITY, UserRole.SHA_ADMIN, UserRole.SUPER_ADMIN), async (req, res, next) => {
     try {
         const { qrPayload } = req.body;
@@ -110,14 +137,20 @@ coverageRouter.post('/verify', authorize(UserRole.FACILITY, UserRole.SHA_ADMIN, 
 
         // Check expiry
         const now = Math.floor(Date.now() / 1000);
-        if (now > parsed.expiresAt) {
+        if (typeof parsed.expiresAt !== 'number' || now > parsed.expiresAt) {
             return res.status(400).json({ success: false, error: 'QR code expired. Patient must generate a new one.' });
         }
 
-        // Verify HMAC signature (tamper detection)
-        const tokenData = `${parsed.patientShaId}:${parsed.coverageActive}:${parsed.tier}:${parsed.issuedAt}`;
-        const expectedToken = generateVerificationToken(tokenData);
-        if (parsed.verificationToken !== expectedToken) {
+        // Verify HMAC signature (tamper detection, covers expiresAt too)
+        const { verificationToken, ...unsigned } = parsed;
+        let expectedToken: string;
+        try {
+            expectedToken = signPayload(unsigned);
+        } catch (e) {
+            logger.error('Coverage signing misconfigured', e);
+            return res.status(500).json({ success: false, error: 'Verification temporarily unavailable' });
+        }
+        if (!verificationToken || !safeEqual(verificationToken, expectedToken)) {
             return res.status(400).json({ success: false, error: 'QR code verification failed — possible tampering' });
         }
 
@@ -127,6 +160,8 @@ coverageRouter.post('/verify', authorize(UserRole.FACILITY, UserRole.SHA_ADMIN, 
             select: {
                 id: true,
                 fullName: true,
+                crNumber: true,
+                nationalId: true,
                 wallet: { select: { coverageStatus: true, balanceAfya: true, lockedAfya: true, coverTypes: true } },
                 afyaScore: { select: { tier: true, streakDays: true } },
             },
@@ -143,12 +178,26 @@ coverageRouter.post('/verify', authorize(UserRole.FACILITY, UserRole.SHA_ADMIN, 
         // Determine tier-specific covered services
         const coveredServices = getCoveredServices(liveTier);
 
-        // Record the verification event
+        // Scanning facility (needed for the SHA call header and the audit record)
         const facilityUser = await prisma.user.findUnique({
             where: { id: req.user!.userId },
-            select: { Facility: { select: { id: true } } },
+            select: { Facility: { select: { id: true, mflCode: true } } },
         });
 
+        // Live SHA registry check using identifiers from OUR database, not the QR.
+        // Never fails the whole request: if SHA is down the facility still gets local coverage.
+        const identifier = resolveIdentifier(patient);
+        const sha = identifier
+            ? await checkShaEligibility(identifier, facilityUser?.Facility?.mflCode)
+            : null;
+
+        // Learn the CR ID once so future checks use DHA's preferred identifier
+        if (!patient.crNumber && sha?.crNumber && !sha.mock) {
+            prisma.user.update({ where: { id: patient.id }, data: { crNumber: sha.crNumber } })
+                .catch(e => logger.warn('Failed to persist crNumber', e));
+        }
+
+        // Record the verification event
         if (facilityUser?.Facility) {
             await prisma.coverageVerification.create({
                 data: {
@@ -162,28 +211,91 @@ coverageRouter.post('/verify', authorize(UserRole.FACILITY, UserRole.SHA_ADMIN, 
             });
         }
 
+        const message = sha?.state === 'DECEASED'
+            ? '⛔ Patient is recorded as deceased. Do not proceed.'
+            : liveCoverageActive
+                ? `✅ Patient has active SHIF coverage (${liveTier} tier)`
+                : '❌ Patient coverage is NOT active. Please advise patient to contribute.';
+
         // Privacy-preserving response — facility sees ONLY:
-        // - Coverage active/inactive
-        // - Tier
-        // - Covered service types
+        // - Coverage active/inactive, tier, covered service types
+        // - SHA registry eligibility, scheme names, consent flags
         // - Patient name (for identity confirmation)
-        // Facility does NOT see: balance, contribution history, financial details
         res.json({
             success: true,
             data: {
                 coverageActive: liveCoverageActive,
                 tier: liveTier,
                 tierLabel: liveTier.charAt(0) + liveTier.slice(1).toLowerCase(),
-                patientName: patient.fullName,
+                patientName: sha?.fullName || patient.fullName,
                 coveredServices,
                 coverTypes: patient.wallet.coverTypes,
-                message: liveCoverageActive
-                    ? `✅ Patient has active SHIF coverage (${liveTier} tier)`
-                    : '❌ Patient coverage is NOT active. Please advise patient to contribute.',
+                sha: sha && {
+                    state: sha.state, // ELIGIBLE | NOT_ELIGIBLE | DECEASED | NOT_FOUND | UNAVAILABLE
+                    eligible: sha.eligible,
+                    schemes: sha.schemes,
+                    isPomsf: sha.isPomsf,
+                    biometricsEnforced: sha.biometricsEnforced, // consent step at facility
+                    otpAllowed: sha.otpAllowed,
+                    message: sha.message,
+                    mock: sha.mock,
+                    checkedAt: sha.checkedAt,
+                },
+                message,
             },
         });
 
-        logger.info(`Coverage verified: patient=${parsed.patientShaId} active=${liveCoverageActive} tier=${liveTier}`);
+        logger.info(
+            `Coverage verified: patient=${parsed.patientShaId} active=${liveCoverageActive} tier=${liveTier} sha=${sha?.state ?? 'NO_IDENTIFIER'}`,
+        );
+    } catch (err) {
+        next(err);
+    }
+});
+
+// ── GET /api/v1/coverage/eligibility ─────────────────────────────────────────
+// Patient-initiated "Check eligibility" — queries the SHA registry for the
+// signed-in user's own status.
+coverageRouter.get('/eligibility', async (req, res, next) => {
+    try {
+        const userId = req.user!.userId;
+
+        const user = await prisma.user.findUnique({
+            where: { id: userId },
+            select: { crNumber: true, nationalId: true },
+        });
+
+        if (!user) {
+            return res.status(404).json({ success: false, error: 'User not found' });
+        }
+
+        const identifier = resolveIdentifier(user);
+        if (!identifier) {
+            return res.json({
+                success: true,
+                data: {
+                    state: 'NO_IDENTIFIER',
+                    eligible: false,
+                    schemes: [],
+                    isPomsf: false,
+                    mock: false,
+                    message: 'Add your National ID or SHA number to check eligibility.',
+                    checkedAt: new Date().toISOString(),
+                },
+            });
+        }
+
+        const result = await checkShaEligibility(identifier); // uses SHA_DEFAULT_FACILITY_CODE
+
+        // Learn the CR ID once so future checks use DHA's preferred identifier
+        if (!user.crNumber && result.crNumber && !result.mock) {
+            prisma.user.update({ where: { id: userId }, data: { crNumber: result.crNumber } })
+                .catch(e => logger.warn('Failed to persist crNumber', e));
+        }
+
+        // Patient view: strip facility-only consent flags
+        const { biometricsEnforced, otpAllowed, ...view } = result;
+        res.json({ success: true, data: view });
     } catch (err) {
         next(err);
     }

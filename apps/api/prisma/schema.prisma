@@ -49,6 +49,7 @@ model User {
   beneficiaryOf         Beneficiary[]          @relation("BeneficiaryOf")
   sambazaSent           Transaction[]          @relation("SambazaSender")
   sambazaReceived       Transaction[]          @relation("SambazaRecipient")
+  crNumber String? @unique
 
   @@index([phoneHash])
   @@index([email])

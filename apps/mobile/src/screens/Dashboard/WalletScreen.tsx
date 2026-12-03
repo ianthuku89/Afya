@@ -2,6 +2,7 @@ import React, { useEffect, useState, useCallback } from 'react';
 import {
   View, Text, SafeAreaView, TouchableOpacity, ActivityIndicator, ScrollView, RefreshControl, StyleSheet,
 } from 'react-native';
+import QRCode from 'react-native-qrcode-svg';
 import { useAuthStore } from '../../store/auth';
 import { client } from '../../api/client';
 import { Feather } from '@expo/vector-icons';
@@ -37,6 +38,32 @@ interface CoverageStatus {
   }>;
 }
 
+type EligibilityState =
+  | 'ELIGIBLE'
+  | 'NOT_ELIGIBLE'
+  | 'DECEASED'
+  | 'NOT_FOUND'
+  | 'UNAVAILABLE'
+  | 'NO_IDENTIFIER';
+
+interface EligibilityResult {
+  state: EligibilityState;
+  eligible: boolean;
+  message: string;
+  schemes: string[];
+  mock?: boolean;
+  checkedAt: string;
+}
+
+const ELIGIBILITY_TITLES: Record<EligibilityState, string> = {
+  ELIGIBLE: 'Eligible for SHA services',
+  NOT_ELIGIBLE: 'Not currently eligible',
+  NOT_FOUND: 'No SHA record found',
+  NO_IDENTIFIER: 'ID required',
+  DECEASED: 'Record flagged',
+  UNAVAILABLE: 'Check unavailable',
+};
+
 const TIER_FACILITIES: Record<string, string> = {
   BRONZE: 'Level 1 & 2 Facilities',
   SILVER: 'Level 2 & 3 Facilities',
@@ -53,6 +80,10 @@ export default function CoverageScreen() {
   const [qrExpiry, setQrExpiry] = useState(0);
   const [activeTab, setActiveTab] = useState<'qr' | 'details'>('qr');
 
+  // SHA eligibility (patient-initiated)
+  const [elig, setElig] = useState<EligibilityResult | null>(null);
+  const [checking, setChecking] = useState(false);
+
   const fetchData = useCallback(async () => {
     try {
       const [qrRes, statusRes] = await Promise.all([
@@ -66,6 +97,25 @@ export default function CoverageScreen() {
       console.error('Failed to fetch coverage data:', e);
     } finally {
       setLoading(false);
+    }
+  }, []);
+
+  const checkEligibility = useCallback(async () => {
+    setChecking(true);
+    try {
+      const res = await client.get('/coverage/eligibility');
+      setElig(res.data.data);
+    } catch (e) {
+      console.error('Eligibility check failed:', e);
+      setElig({
+        state: 'UNAVAILABLE',
+        eligible: false,
+        schemes: [],
+        checkedAt: new Date().toISOString(),
+        message: 'Could not reach the eligibility service. Check your connection and try again.',
+      });
+    } finally {
+      setChecking(false);
     }
   }, []);
 
@@ -95,6 +145,7 @@ export default function CoverageScreen() {
   const isActive = qrData?.coverageActive ?? coverageData?.coverageActive ?? false;
   const statusColor = isActive ? colors.accent : colors.danger;
   const expiryColor = qrExpiry > 60 ? colors.accent : colors.danger;
+  const eligColor = !elig ? colors.muted : elig.eligible ? colors.accent : colors.danger;
 
   if (loading) {
     return (
@@ -104,6 +155,61 @@ export default function CoverageScreen() {
       </SafeAreaView>
     );
   }
+
+  // SHA eligibility card, shown on both tabs
+  const eligibilityCard = (
+    <View style={s.card}>
+      <View style={s.cardTitleRow}>
+        <View style={s.iconBox}>
+          <Feather name="shield" size={20} color={colors.accent} />
+        </View>
+        <Text style={[s.sectionTitle, s.flex]}>SHA Eligibility</Text>
+      </View>
+      <Text style={[s.body, { color: colors.muted, marginBottom: 14 }]}>
+        Check your status directly with the Social Health Authority registry.
+      </Text>
+
+      {elig && (
+        <View style={s.eligResult}>
+          <View style={s.statusRow}>
+            <View style={[s.dot, { backgroundColor: eligColor }]} />
+            <Text style={[s.statusText, { color: eligColor }]}>{ELIGIBILITY_TITLES[elig.state]}</Text>
+          </View>
+          <Text style={[s.body, { color: colors.muted, marginTop: 6 }]}>{elig.message}</Text>
+
+          {elig.schemes.length > 0 && (
+            <View style={s.chipRow}>
+              {elig.schemes.map((name) => (
+                <View key={name} style={s.chip}>
+                  <Text style={s.chipText}>{name}</Text>
+                </View>
+              ))}
+            </View>
+          )}
+
+          <Text style={[s.small, tabularNums, { marginTop: 8 }]}>
+            Checked {new Date(elig.checkedAt).toLocaleTimeString('en-KE', { timeStyle: 'short' })}
+            {elig.mock ? ' · Test data (SHA API not connected)' : ''}
+          </Text>
+        </View>
+      )}
+
+      <TouchableOpacity
+        style={[s.primaryButton, checking && { opacity: 0.6 }]}
+        onPress={checkEligibility}
+        disabled={checking}
+        accessibilityRole="button"
+        accessibilityState={{ busy: checking, disabled: checking }}
+      >
+        {checking ? (
+          <ActivityIndicator size="small" color={colors.accentInk} />
+        ) : (
+          <Feather name="shield" size={16} color={colors.accentInk} />
+        )}
+        <Text style={s.primaryText}>{elig ? 'Check again' : 'Check eligibility'}</Text>
+      </TouchableOpacity>
+    </View>
+  );
 
   return (
     <SafeAreaView style={s.screen}>
@@ -170,12 +276,21 @@ export default function CoverageScreen() {
                 </Text>
               </View>
 
-              {/* QR Code Area */}
+              {/* QR Code: hidden once expired so a stale code is never shown */}
               <View style={s.qrBox}>
-                <Feather name="maximize" size={64} color={colors.text} />
-                <Text style={[s.small, tabularNums, { marginTop: 8, textAlign: 'center' }]}>
-                  {qrData?.qrString?.substring(0, 20) || 'QR'}...
-                </Text>
+                {qrData?.qrString && qrExpiry > 0 ? (
+                  <QRCode
+                    value={qrData.qrString}
+                    size={168}
+                    backgroundColor="transparent"
+                    color={colors.text}
+                  />
+                ) : (
+                  <>
+                    <Feather name="maximize" size={64} color={colors.muted} />
+                    <Text style={[s.small, { marginTop: 8, textAlign: 'center' }]}>QR expired</Text>
+                  </>
+                )}
               </View>
 
               <Text style={s.patient}>{qrData?.patientName || user?.name || 'SHA Member'}</Text>
@@ -210,6 +325,9 @@ export default function CoverageScreen() {
               </TouchableOpacity>
             </View>
 
+            {/* SHA Eligibility */}
+            {eligibilityCard}
+
             {/* Usage Instructions */}
             <View style={s.card}>
               <View style={s.cardTitleRow}>
@@ -219,12 +337,15 @@ export default function CoverageScreen() {
                 <Text style={[s.sectionTitle, s.flex]}>How to use at hospital</Text>
               </View>
               <Text style={[s.body, { color: colors.muted }]}>
-                Present this QR code at any SHA-accredited facility. The facility scans it to verify your active SHIF membership and preventive tier package. Curative care is 100% free under the UHC Walk-In Walk-Out policy.
+                Present this QR code at any SHA-accredited facility. The facility scans it and checks your eligibility live against the SHA registry, along with your preventive tier package. Curative care is 100% free under the UHC Walk-In Walk-Out policy.
               </Text>
             </View>
           </>
         ) : (
           <>
+            {/* SHA Eligibility */}
+            {eligibilityCard}
+
             {/* Coverage Details Tab */}
             <View style={s.card}>
               <Text style={[s.eyebrow, { marginBottom: 6 }]}>SHIF MEMBERSHIP DETAILS</Text>
@@ -372,6 +493,17 @@ const s = StyleSheet.create({
   facilities: { fontFamily: fonts.medium, fontSize: 13, color: colors.muted },
   streakText: { fontFamily: fonts.semibold, fontSize: 13, color: colors.text },
   expiryText: { fontFamily: fonts.medium, fontSize: 13, flexShrink: 1 },
+
+  // Eligibility
+  eligResult: {
+    marginBottom: 14, padding: 14, borderRadius: radii.icon, borderWidth: 1, borderColor: colors.line,
+  },
+  chipRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 },
+  chip: {
+    paddingHorizontal: 10, paddingVertical: 4, borderRadius: radii.pill,
+    borderWidth: 1, borderColor: colors.line,
+  },
+  chipText: { fontFamily: fonts.semibold, fontSize: 12, color: colors.text },
 
   // Status
   dot: { width: 7, height: 7, borderRadius: 4 },
