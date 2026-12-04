@@ -26,6 +26,14 @@ RUN npx prisma generate --schema=apps/api/prisma/schema.prisma
 # Copy API source and compile
 COPY apps/api/ apps/api/
 WORKDIR /app/apps/api
+
+# Fail fast with a clear message if the schema in this build is missing the new model
+# (means the schema change was not committed/pushed, or prisma/ is ignored by .dockerignore)
+RUN grep -q "model YearlyContribution" prisma/schema.prisma
+
+# Generate again AFTER the full copy so the client always matches the schema
+# that tsc compiles against (the COPY above can overwrite what was generated earlier)
+RUN npx prisma generate --schema=prisma/schema.prisma
 RUN npx tsc --project tsconfig.json
 
 # Stage 2: production image
