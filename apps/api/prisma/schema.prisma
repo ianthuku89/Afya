@@ -50,6 +50,7 @@ model User {
   sambazaSent           Transaction[]          @relation("SambazaSender")
   sambazaReceived       Transaction[]          @relation("SambazaRecipient")
   crNumber              String?                @unique
+  yearlyContributions   YearlyContribution[]
 
   @@index([phoneHash])
   @@index([email])
