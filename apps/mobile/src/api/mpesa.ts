@@ -1,11 +1,15 @@
 import { client } from './client';
 
+/** Part of a payment that overflowed this year's target and was credited to a later year. */
+export type Carryover = { amount: number; fromYear: number; toYear: number };
+
 export type PaymentResult = {
   status: 'SUCCESS' | 'FAILED' | 'TIMEOUT';
   receipt?: string;
   message?: string;
   streak?: number;
   tier?: string; // e.g. "Bronze"
+  carryover?: Carryover; // present only when part of the payment was pushed to a later year
 };
 
 /**
@@ -46,9 +50,20 @@ export async function startShifPush(triggerTxRef: string, phone?: string): Promi
   return id;
 }
 
+/** Only accept a well-formed carryover from the server; ignore anything else. */
+function parseCarryover(raw: any): Carryover | undefined {
+  if (!raw) return undefined;
+  const amount = Number(raw.amount);
+  const fromYear = Number(raw.fromYear);
+  const toYear = Number(raw.toYear);
+  if (!Number.isFinite(amount) || amount <= 0) return undefined;
+  if (!Number.isFinite(fromYear) || !Number.isFinite(toYear)) return undefined;
+  return { amount, fromYear, toYear };
+}
+
 /**
  * Polls GET /payment/status/:id until the payment is settled, or we time out.
- * The backend answers { status: 'PENDING' | 'SUCCESS' | 'FAILED', receipt, resultCode, message, streak, tier }.
+ * The backend answers { status: 'PENDING' | 'SUCCESS' | 'FAILED', receipt, resultCode, message, streak, tier, carryover }.
  * If the Daraja callback is late, the backend asks Daraja directly, so this keeps working
  * even when the callback cannot reach the server.
  */
@@ -68,6 +83,7 @@ export async function waitForPayment(
           receipt: d.receipt ?? undefined,
           streak: d.streak ?? undefined,
           tier: d.tier ? String(d.tier).charAt(0).toUpperCase() + String(d.tier).slice(1).toLowerCase() : undefined,
+          carryover: parseCarryover(d.carryover),
         };
       }
       if (d?.status === 'FAILED') {

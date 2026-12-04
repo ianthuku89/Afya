@@ -3,6 +3,7 @@ import { prisma } from '../lib/prisma.js';
 import { authenticate, authorize } from '../middleware/auth.js';
 import { UserRole } from '@afyaToken/types';
 import { logger } from '../lib/logger.js';
+import { annualTargetFor, nairobiYear } from '../lib/yearlyContribution.js';
 
 export const afyaScoreRouter = Router();
 
@@ -76,7 +77,8 @@ export function getTierFromStreak(streakDays: number): string {
 }
 
 // ── GET /api/v1/afyascore ────────────────────────────────────────────────────
-// Returns the authenticated user's tier, streak, contribution total, and perks.
+// Returns the authenticated user's tier, streak, contribution total, perks,
+// and this year's contribution summary (including anything carried to later years).
 // Score points have been removed; tier is derived solely from streakDays.
 afyaScoreRouter.get('/', async (req, res, next) => {
     try {
@@ -108,6 +110,17 @@ afyaScoreRouter.get('/', async (req, res, next) => {
             ? Math.max(0, nextTierInfo.minStreak - afyaScore.streakDays)
             : 0;
 
+        // ── Yearly contribution summary (Africa/Nairobi calendar year) ──
+        const year = nairobiYear();
+        const yearRows = await prisma.yearlyContribution.findMany({
+            where: { userId, year: { gte: year } },
+            orderBy: { year: 'asc' },
+        });
+        const yearContributed = Number(yearRows.find((r) => r.year === year)?.amount ?? 0);
+        const futureRows = yearRows.filter((r) => r.year > year && Number(r.amount) > 0);
+        const carriedOver = futureRows.reduce((sum, r) => sum + Number(r.amount), 0);
+        const carryOverYear = futureRows.length > 0 ? futureRows[0].year : year + 1;
+
         res.json({
             success: true,
             data: {
@@ -122,6 +135,11 @@ afyaScoreRouter.get('/', async (req, res, next) => {
                 challengesCompleted: afyaScore.challengesCompleted,
                 weeklyTarget: Number(afyaScore.weeklyTarget),
                 perks: currentPerks,
+                year,
+                yearContributed,
+                yearTarget: annualTargetFor(year),
+                carriedOver,
+                carryOverYear,
                 nextTier: nextTierKey ? {
                     tier: nextTierKey,
                     label: nextTierInfo!.label,
@@ -274,4 +292,3 @@ afyaScoreRouter.get('/stats', authorize(UserRole.SUPER_ADMIN, UserRole.SHA_ADMIN
         next(err);
     }
 });
-

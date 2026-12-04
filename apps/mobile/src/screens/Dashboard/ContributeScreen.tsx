@@ -9,7 +9,7 @@ import {
   ScrollView,
   StyleSheet,
 } from 'react-native';
-import { startStkPush, waitForPayment, errorMessage } from '../../api/mpesa';
+import { startStkPush, waitForPayment, errorMessage, Carryover } from '../../api/mpesa';
 import { useNavigation } from '@react-navigation/native';
 import { Feather } from '@expo/vector-icons';
 import MerchantPaymentModal from './MerchantPaymentModal';
@@ -24,12 +24,19 @@ const Slider = require('@react-native-community/slider').default as React.Compon
 const ACCENT_SOFT = colors.accent + '14'; // accent at about 8% opacity
 const QUICK_AMOUNTS = [30, 50, 100, 150, 300];
 
+type SuccessData = {
+  tx: string;
+  newStreak: number;
+  newTier: string;
+  carryover?: Carryover | null;
+};
+
 export default function ContributeScreen() {
   const [amount, setAmount] = useState(30);
   const [loading, setLoading] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
   const [merchantModalVisible, setMerchantModalVisible] = useState(false);
-  const [successData, setSuccessData] = useState<{ tx: string; newStreak: number; newTier: string } | null>(null);
+  const [successData, setSuccessData] = useState<SuccessData | null>(null);
   const navigation = useNavigation<any>();
 
   // Real Daraja flow. Success is only shown after the callback confirms payment.
@@ -49,11 +56,12 @@ export default function ContributeScreen() {
       const result = await waitForPayment(checkoutRequestId);
 
       if (result.status === 'SUCCESS') {
-        // Streak/tier are updated server-side in the callback and returned by the status endpoint
+        // Streak/tier/carryover are decided server-side in the callback and returned by the status endpoint
         setSuccessData({
           tx: result.receipt || checkoutRequestId,
           newStreak: result.streak ?? 1,
           newTier: result.tier ?? 'Bronze',
+          carryover: result.carryover ?? null,
         });
       } else {
         Alert.alert('Payment not completed', result.message || 'Please try again.');
@@ -68,65 +76,84 @@ export default function ContributeScreen() {
 
   const handleMerchantSuccess = (details: { merchantAmount: number; shifDeducted: boolean }) => {
     setMerchantModalVisible(false);
+    // NOTE: still hardcoded. Carry-over only shows here once the merchant flow
+    // returns real server data (streak, tier, carryover).
     setSuccessData({
       tx: `C2B-${Date.now()}`,
       newStreak: 1,
       newTier: 'Bronze',
+      carryover: null,
     });
   };
 
   // ---------- Success view ----------
   if (successData) {
     const tierDot = tierColors[successData.newTier.toUpperCase()] ?? tierColors.BRONZE;
+    const carry = successData.carryover && successData.carryover.amount > 0 ? successData.carryover : null;
     return (
       <SafeAreaView style={s.safe}>
-        <View style={s.successWrap}>
-          <View style={s.successRing}>
-            <Feather name="check" size={36} color={colors.accent} />
-          </View>
-          <Text style={s.successTitle}>SHIF Cover Boosted</Text>
-          <Text style={s.successBody}>
-            KES {amount} routed to your Social Health Authority (SHA) account via Paybill 200222
-          </Text>
-          <Text style={s.txText}>TX: {successData.tx}</Text>
+        <ScrollView contentContainerStyle={s.successScroll}>
+          <View style={s.successWrap}>
+            <View style={s.successRing}>
+              <Feather name="check" size={36} color={colors.accent} />
+            </View>
+            <Text style={s.successTitle}>SHIF Cover Boosted</Text>
+            <Text style={s.successBody}>
+              KES {amount} routed to your Social Health Authority (SHA) account via Paybill 200222
+            </Text>
+            <Text style={s.txText}>TX: {successData.tx}</Text>
 
-          <View style={[s.card, s.streakCard]}>
-            <View style={s.rowBetween}>
-              <View style={s.row}>
-                <Feather name="trending-up" size={16} color={colors.accent} />
-                <Text style={s.streakHeading}>Contribution Streak</Text>
+            <View style={[s.card, s.streakCard]}>
+              <View style={s.rowBetween}>
+                <View style={s.row}>
+                  <Feather name="trending-up" size={16} color={colors.accent} />
+                  <Text style={s.streakHeading}>Contribution Streak</Text>
+                </View>
+                <View style={s.row}>
+                  <View style={[s.dot, { backgroundColor: tierDot }]} />
+                  <Text style={s.tierText}>{successData.newTier} Tier</Text>
+                </View>
               </View>
-              <View style={s.row}>
-                <View style={[s.dot, { backgroundColor: tierDot }]} />
-                <Text style={s.tierText}>{successData.newTier} Tier</Text>
+              <View style={s.streakPanel}>
+                <Text style={s.streakNumber}>+{successData.newStreak}</Text>
+                <View style={s.flex1}>
+                  <Text style={s.streakPanelTitle}>Day Streak Counted</Text>
+                  <Text style={s.small}>Contribute daily to unlock Silver, Gold & Platinum packages</Text>
+                </View>
               </View>
             </View>
-            <View style={s.streakPanel}>
-              <Text style={s.streakNumber}>+{successData.newStreak}</Text>
-              <View style={s.flex1}>
-                <Text style={s.streakPanelTitle}>Day Streak Counted</Text>
-                <Text style={s.small}>Contribute daily to unlock Silver, Gold & Platinum packages</Text>
+
+            {/* Carry-over notice: shown when this payment pushed past the year's target */}
+            {carry && (
+              <View style={s.carryNotice} accessibilityRole="alert">
+                <View style={s.row}>
+                  <Feather name="calendar" size={16} color={colors.accent} />
+                  <Text style={s.noticeTitle}>{carry.fromYear} contributions complete</Text>
+                </View>
+                <Text style={s.small}>
+                  KES {carry.amount} of this payment has been carried forward and credited to {carry.toYear}.
+                </Text>
               </View>
+            )}
+
+            <View style={s.successActions}>
+              <TouchableOpacity
+                style={s.primaryBtn}
+                onPress={() => { setSuccessData(null); navigation.navigate('Home' as never); }}
+                accessibilityRole="button"
+              >
+                <Text style={s.primaryBtnText}>Return Home</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={s.secondaryBtn}
+                onPress={() => { setSuccessData(null); navigation.navigate('TierBenefits' as never); }}
+                accessibilityRole="button"
+              >
+                <Text style={s.secondaryBtnText}>View Preventive Packages</Text>
+              </TouchableOpacity>
             </View>
           </View>
-
-          <View style={s.successActions}>
-            <TouchableOpacity
-              style={s.primaryBtn}
-              onPress={() => { setSuccessData(null); navigation.navigate('Home' as never); }}
-              accessibilityRole="button"
-            >
-              <Text style={s.primaryBtnText}>Return Home</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={s.secondaryBtn}
-              onPress={() => { setSuccessData(null); navigation.navigate('TierBenefits' as never); }}
-              accessibilityRole="button"
-            >
-              <Text style={s.secondaryBtnText}>View Preventive Packages</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
+        </ScrollView>
       </SafeAreaView>
     );
   }
@@ -369,6 +396,18 @@ const s = StyleSheet.create({
   noticeTitle: { fontFamily: fonts.bold, fontSize: 13, color: colors.accent },
   statusMessage: { fontFamily: fonts.medium, fontSize: 14, color: colors.accent, textAlign: 'center' },
 
+  // Carry-over notice (success view)
+  carryNotice: {
+    width: '100%',
+    gap: 8,
+    padding: 18,
+    marginBottom: 12,
+    borderRadius: radii.card,
+    backgroundColor: ACCENT_SOFT,
+    borderWidth: 1,
+    borderColor: colors.accent + '33',
+  },
+
   // Buttons
   primaryBtn: {
     height: 52,
@@ -392,7 +431,8 @@ const s = StyleSheet.create({
   secondaryBtnText: { fontFamily: fonts.semibold, fontSize: 14, color: colors.text },
 
   // Success view
-  successWrap: { flex: 1, justifyContent: 'center', alignItems: 'center', paddingHorizontal: 24, gap: 12 },
+  successScroll: { flexGrow: 1, justifyContent: 'center', paddingVertical: 24 },
+  successWrap: { alignItems: 'center', paddingHorizontal: 24, gap: 12 },
   successRing: {
     width: 80,
     height: 80,

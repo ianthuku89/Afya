@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { decrypt } from '../lib/crypto.js';
 import { logger } from '../lib/logger.js';
 import { prisma } from '../lib/prisma.js';
+import { recordContribution } from '../lib/yearlyContribution.js';
 import { creditShifAccount } from '../services/shifService.js';
 import { getTierFromStreak } from '../routes/afyascore.js';
 
@@ -447,12 +448,19 @@ export async function finalizePayment(checkoutRequestId: string, outcome: Outcom
     // Record the confirmed payment. No on-chain step: the DB is the ledger.
     // Only direct contributions credit lockedAfya; merchant/auto-deduct rows do not.
     const ledgerRef = `LEDGER_${tx.id}`;
+    const walletId = tx.wallet.id;
+    // KES that counts toward the yearly target. Merchant payments count only their SHIF part.
+    const yearlyKES = isMerchant ? tx.shifAmountKES ?? 0 : amountKES;
     try {
-        await prisma.$transaction([
-            ...(isDirect
-                ? [prisma.wallet.update({ where: { id: tx.wallet.id }, data: { lockedAfya: { increment: amountKES } } })]
-                : []),
-            prisma.transaction.update({
+        await prisma.$transaction(async (db) => {
+            if (isDirect) {
+                await db.wallet.update({ where: { id: walletId }, data: { lockedAfya: { increment: amountKES } } });
+            }
+            // Same transaction as the CONFIRMED status: the year is credited exactly once,
+            // and the status endpoint can never show SUCCESS before the carry-over exists.
+            const credit = yearlyKES > 0 ? await recordContribution(db, userId, yearlyKES) : null;
+            const carry = credit?.carryover ?? null;
+            await db.transaction.update({
                 where: { id: tx.id },
                 data: {
                     status: 'CONFIRMED',
@@ -461,12 +469,15 @@ export async function finalizePayment(checkoutRequestId: string, outcome: Outcom
                     mpesaReceipt: outcome.receipt,
                     resultCode: 0,
                     resultDesc: outcome.resultDesc,
+                    carryoverAmountKES: carry?.amount ?? null,
+                    carryoverFromYear: carry?.fromYear ?? null,
+                    carryoverToYear: carry?.toYear ?? null,
                 },
-            }),
-        ]);
+            });
+        });
     } catch (err) {
-        // Safe to reopen: the wallet increment and CONFIRMED status are one atomic
-        // DB transaction, so a retry can't double-credit.
+        // Safe to reopen: the wallet increment, the yearly credit and the CONFIRMED status
+        // are one atomic DB transaction, so a retry can't double-credit.
         await prisma.transaction.update({ where: { id: tx.id }, data: { status: 'PENDING' } });
         throw err;
     }
@@ -1290,6 +1301,17 @@ export const paymentController = {
                 tier = score?.tier as string | undefined;
             }
 
+            // Part of this payment that overflowed the year's target into a later year.
+            // Not shown for Sambaza: the person polling is the sender, the credit is the recipient's.
+            const carryover =
+                status === 'SUCCESS' && tx.source !== 'SAMBAZA' && (tx.carryoverAmountKES ?? 0) > 0
+                    ? {
+                          amount: tx.carryoverAmountKES!,
+                          fromYear: tx.carryoverFromYear!,
+                          toYear: tx.carryoverToYear!,
+                      }
+                    : undefined;
+
             return res.status(200).json({
                 success: true,
                 data: {
@@ -1304,6 +1326,7 @@ export const paymentController = {
                             : tx.resultDesc,
                     streak,
                     tier,
+                    carryover,
                 },
             });
         } catch (error) {

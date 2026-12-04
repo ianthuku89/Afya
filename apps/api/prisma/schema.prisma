@@ -49,7 +49,7 @@ model User {
   beneficiaryOf         Beneficiary[]          @relation("BeneficiaryOf")
   sambazaSent           Transaction[]          @relation("SambazaSender")
   sambazaReceived       Transaction[]          @relation("SambazaRecipient")
-  crNumber String? @unique
+  crNumber              String?                @unique
 
   @@index([phoneHash])
   @@index([email])
@@ -163,12 +163,15 @@ model Transaction {
   wallet Wallet? @relation(fields: [walletId], references: [id])
 
   // Daraja / M-PESA fields
-  checkoutRequestId String? @unique
-  merchantRequestId String? // Daraja MerchantRequestID (returned by STK push)
-  amountKES         Int? // Amount we asked Daraja to charge (TOTAL for MERCHANT rows); callback amount is verified against this
-  mpesaReceipt      String?
-  resultCode        Int?
-  resultDesc        String?
+  checkoutRequestId  String? @unique
+  merchantRequestId  String? // Daraja MerchantRequestID (returned by STK push)
+  amountKES          Int? // Amount we asked Daraja to charge (TOTAL for MERCHANT rows); callback amount is verified against this
+  mpesaReceipt       String?
+  resultCode         Int?
+  resultDesc         String?
+  carryoverAmountKES Int?
+  carryoverFromYear  Int?
+  carryoverToYear    Int?
 
   // Merchant checkout (source = MERCHANT)
   merchantPaybill   String?

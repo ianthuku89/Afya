@@ -16,13 +16,28 @@ import { useNavigation } from '@react-navigation/native';
 import * as LocalAuthentication from 'expo-local-authentication';
 import { colors, fonts, radii, shadows, tabularNums, tierColors } from '../../theme';
 
+type AfyaData = {
+  tier: string;
+  tierLabel: string;
+  tierFacilities: string;
+  streakDays: number;
+  // Yearly contribution summary (server-decided)
+  year?: number;
+  yearContributed?: number;
+  yearTarget?: number;
+  carriedOver?: number;
+  carryOverYear?: number;
+};
+
+type CoverageRow = { label: string; value: string; active?: boolean };
+
 export default function ProfileScreen() {
   const { user, logout } = useAuthStore();
   const navigation = useNavigation<any>();
   const [isBiometricSupported, setIsBiometricSupported] = useState(false);
   const [isBiometricEnrolled, setIsBiometricEnrolled] = useState(false);
   const [lockingStatus, setLockingStatus] = useState<"IDLE" | "PENDING">("IDLE");
-  const [afyaData, setAfyaData] = useState<{ tier: string; tierLabel: string; tierFacilities: string; streakDays: number } | null>(null);
+  const [afyaData, setAfyaData] = useState<AfyaData | null>(null);
 
   useEffect(() => {
     (async () => {
@@ -66,7 +81,11 @@ export default function ProfileScreen() {
     }
   };
 
-  const coverageRows: { label: string; value: string; active?: boolean }[] = [
+  const yearTarget = afyaData?.yearTarget ?? 0;
+  const yearContributed = afyaData?.yearContributed ?? 0;
+  const yearDone = yearTarget > 0 && yearContributed >= yearTarget;
+
+  const coverageRows: CoverageRow[] = [
     { label: 'SHA Membership Plan', value: 'SHA Universal' },
     { label: 'Primary Healthcare Fund', value: 'Active ✓', active: true },
     { label: 'Emergency Fund', value: 'Active ✓', active: true },
@@ -74,6 +93,19 @@ export default function ProfileScreen() {
     { label: 'Facility Access', value: afyaData?.tierFacilities || 'Level 1 & 2' },
     { label: 'SHIF Paybill Routing', value: '200222' },
     { label: 'Auto-Deduct Rate', value: 'KES 30 / day' },
+    ...(afyaData && yearTarget > 0
+      ? [{
+          label: `${afyaData.year} Contributions`,
+          value: yearDone ? 'Complete ✓' : `KES ${yearContributed} / ${yearTarget}`,
+          active: yearDone,
+        }]
+      : []),
+    ...(afyaData && (afyaData.carriedOver ?? 0) > 0
+      ? [{
+          label: `Carried forward to ${afyaData.carryOverYear}`,
+          value: `KES ${afyaData.carriedOver}`,
+        }]
+      : []),
   ];
 
   const tierDotColor = afyaData
@@ -114,6 +146,21 @@ export default function ProfileScreen() {
             <Text style={[styles.memberIdText, tabularNums]}>SHA-KE-2024-8821</Text>
           </View>
         </View>
+
+        {/* Carry-over banner: year complete, extra contributions credited to next year */}
+        {afyaData && yearDone && (
+          <View style={styles.carryBanner} accessibilityRole="alert">
+            <View style={styles.statusRow}>
+              <Feather name="calendar" size={16} color={colors.accent} />
+              <Text style={styles.carryBannerTitle}>{afyaData.year} contributions complete</Text>
+            </View>
+            <Text style={styles.small}>
+              {(afyaData.carriedOver ?? 0) > 0
+                ? `Any extra you contribute is carried forward. KES ${afyaData.carriedOver} is already credited to ${afyaData.carryOverYear}.`
+                : `Any extra you contribute is carried forward and credited to ${afyaData.carryOverYear}.`}
+            </Text>
+          </View>
+        )}
 
         {/* Coverage Details */}
         <View style={styles.card}>
@@ -246,6 +293,21 @@ const styles = StyleSheet.create({
     fontSize: 18,
     color: colors.text,
     marginBottom: 8,
+  },
+
+  // Carry-over banner
+  carryBanner: {
+    gap: 8,
+    padding: 18,
+    borderRadius: radii.card,
+    backgroundColor: colors.accent + '14',
+    borderWidth: 1,
+    borderColor: colors.accent + '33',
+  },
+  carryBannerTitle: {
+    fontFamily: fonts.bold,
+    fontSize: 13,
+    color: colors.accent,
   },
 
   // Profile header
