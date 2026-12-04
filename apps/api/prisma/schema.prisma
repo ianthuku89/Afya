@@ -593,3 +593,13 @@ model Beneficiary {
   @@index([ownerId])
   @@map("beneficiaries")
 }
+
+model YearlyContribution {
+  id     String  @id @default(cuid())
+  userId String
+  year   Int
+  amount Decimal @db.Decimal(12, 2)
+  user   User    @relation(fields: [userId], references: [id])
+
+  @@unique([userId, year])
+}
